@@ -14,11 +14,74 @@ namespace KerkenezCalendar.Services
         private static readonly byte[] LegacyEmailSummarizerEntropy = Encoding.UTF8.GetBytes("EmailSummarizer.SecureAccounts.v1");
         private static readonly byte[] KerkenezMailEntropy = Encoding.UTF8.GetBytes("KerkenezMail.SecureAccounts.v1");
 
+        // String entropy for individual tokens and secrets
+        private static readonly byte[] PrimaryStringEntropy = Encoding.UTF8.GetBytes("KerkenezMail.SecureSecrets.v1");
+        private static readonly byte[] LegacyStringEntropy = Encoding.UTF8.GetBytes("EmailSummarizer.SecureSecrets.v1");
+
         private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
             WriteIndented = false,
             PropertyNameCaseInsensitive = true
         };
+
+        /// <summary>
+        /// Encrypts a sensitive string (such as an OAuth Token) using Windows DPAPI.
+        /// Returns a Base64-encoded ciphertext string compatible with Kerkenez Mail.
+        /// </summary>
+        public static string EncryptString(string plainText)
+        {
+            if (string.IsNullOrEmpty(plainText))
+            {
+                return "";
+            }
+
+            try
+            {
+                byte[] plainBytes = Encoding.UTF8.GetBytes(plainText);
+                byte[] cipherBytes = ProtectedData.Protect(plainBytes, PrimaryStringEntropy, DataProtectionScope.CurrentUser);
+                return Convert.ToBase64String(cipherBytes);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[AccountCryptoService] String encryption failed: {ex.Message}");
+                return "";
+            }
+        }
+
+        /// <summary>
+        /// Decrypts a Base64-encoded DPAPI-protected ciphertext into the original plaintext string.
+        /// </summary>
+        public static string DecryptString(string cipherText)
+        {
+            if (string.IsNullOrWhiteSpace(cipherText))
+            {
+                return "";
+            }
+
+            try
+            {
+                byte[] cipherBytes = Convert.FromBase64String(cipherText);
+                byte[][] candidateEntropies = { PrimaryStringEntropy, LegacyStringEntropy };
+                foreach (var entropy in candidateEntropies)
+                {
+                    try
+                    {
+                        byte[] plainBytes = ProtectedData.Unprotect(cipherBytes, entropy, DataProtectionScope.CurrentUser);
+                        return Encoding.UTF8.GetString(plainBytes);
+                    }
+                    catch
+                    {
+                        // Try next entropy
+                    }
+                }
+                return "";
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[AccountCryptoService] String decryption failed: {ex.Message}");
+                return "";
+            }
+        }
 
         public static byte[] EncryptAccounts(List<EmailAccount> accounts)
         {

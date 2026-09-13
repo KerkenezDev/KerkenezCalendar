@@ -30,6 +30,7 @@ namespace KerkenezCalendar.UI.Dialogs
         private Panel _pnlRecurrenceContent = null!;
         private bool _isRecurrenceExpanded = false;
         private ComboBox _cboRecurrenceFreq = null!;
+        private FlowLayoutPanel _pnlInterval = null!;
         private NumericUpDown _numInterval = null!;
         private Label _lblIntervalUnit = null!;
         private FlowLayoutPanel _pnlWeeklyDays = null!;
@@ -145,14 +146,20 @@ namespace KerkenezCalendar.UI.Dialogs
 
             _txtTitle = new TextBox { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9.5F) };
 
-            _dtpDate = new DateTimePicker { Dock = DockStyle.Left, Format = DateTimePickerFormat.Long, Width = (int)(260 * scale) };
+            _dtpDate = new DateTimePicker
+            {
+                Format = DateTimePickerFormat.Long,
+                Width = (int)(260 * scale),
+                Height = (int)(26 * scale),
+                Margin = new Padding(0, 0, (int)(8 * scale), 0)
+            };
             _lblDateRecurrenceNote = new Label
             {
-                Text = "(controlled by recurrence)",
+                Text = "(series start date)",
                 Font = new Font("Segoe UI", 8F, FontStyle.Italic),
                 ForeColor = Color.FromArgb(110, 115, 125),
                 AutoSize = true,
-                Margin = new Padding((int)(6 * scale), (int)(6 * scale), 0, 0),
+                Margin = new Padding(0, (int)(5 * scale), 0, 0),
                 Visible = false
             };
 
@@ -313,10 +320,6 @@ namespace KerkenezCalendar.UI.Dialogs
             _btnToggleRecurrence.Click += (s, e) =>
             {
                 _isRecurrenceExpanded = !_isRecurrenceExpanded;
-                if (_isRecurrenceExpanded && _cboRecurrenceFreq.SelectedIndex == 0)
-                {
-                    _cboRecurrenceFreq.SelectedIndex = 2; // Default to Weekly so all recurrence options appear immediately
-                }
                 _pnlRecurrenceContent.Visible = _isRecurrenceExpanded;
                 UpdateRecurrenceToggleHeader();
                 UpdateDateChooserEnabledState();
@@ -342,7 +345,8 @@ namespace KerkenezCalendar.UI.Dialogs
                 AutoSize = true,
                 FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = false,
-                Margin = new Padding(0, 0, 0, (int)(2 * scale))
+                MinimumSize = new Size((int)(260 * scale), (int)(28 * scale)),
+                Margin = new Padding(0, 0, 0, (int)(4 * scale))
             };
             datePickerRow.Controls.Add(_dtpDate);
             datePickerRow.Controls.Add(_lblDateRecurrenceNote);
@@ -503,15 +507,24 @@ namespace KerkenezCalendar.UI.Dialogs
             _cboRecurrenceFreq.Items.AddRange(new object[] { "None", "Daily", "Weekly", "Monthly", "Yearly" });
             _cboRecurrenceFreq.SelectedIndex = 0;
 
+            _pnlInterval = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(0),
+                Visible = false
+            };
             var lblEvery = new Label { Text = "Every:", AutoSize = true, Margin = new Padding((int)(10 * scale), 4, 6, 0) };
             _numInterval = new NumericUpDown { Width = (int)(55 * scale), Minimum = 1, Maximum = 99, Value = 1 };
             _lblIntervalUnit = new Label { Text = "day(s)", AutoSize = true, Margin = new Padding(6, 4, 0, 0) };
+            _pnlInterval.Controls.Add(lblEvery);
+            _pnlInterval.Controls.Add(_numInterval);
+            _pnlInterval.Controls.Add(_lblIntervalUnit);
 
             rowFreq.Controls.Add(lblFreq);
             rowFreq.Controls.Add(_cboRecurrenceFreq);
-            rowFreq.Controls.Add(lblEvery);
-            rowFreq.Controls.Add(_numInterval);
-            rowFreq.Controls.Add(_lblIntervalUnit);
+            rowFreq.Controls.Add(_pnlInterval);
 
             // 2. Weekly Days Panel
             _pnlWeeklyDays = new FlowLayoutPanel
@@ -739,6 +752,7 @@ namespace KerkenezCalendar.UI.Dialogs
                 _ => "day(s)"
             };
 
+            _pnlInterval.Visible = isRecurring;
             _pnlWeeklyDays.Visible = freq.Equals("Weekly", StringComparison.OrdinalIgnoreCase);
             _pnlMonthlyOptions.Visible = freq.Equals("Monthly", StringComparison.OrdinalIgnoreCase);
             _pnlYearlyOptions.Visible = freq.Equals("Yearly", StringComparison.OrdinalIgnoreCase);
@@ -885,10 +899,11 @@ namespace KerkenezCalendar.UI.Dialogs
         {
             var pattern = BuildPatternFromUI();
             bool isRecurring = pattern.IsActive;
-            _dtpDate.Enabled = !isRecurring;
+            _dtpDate.Enabled = true;
             if (_lblDateRecurrenceNote != null)
             {
                 _lblDateRecurrenceNote.Visible = isRecurring;
+                _lblDateRecurrenceNote.Text = isRecurring ? "(series start date)" : "";
             }
         }
 

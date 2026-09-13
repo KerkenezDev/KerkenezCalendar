@@ -184,6 +184,13 @@ namespace KerkenezCalendar.UI
             _agendaView.EventSelected += OnEventSelectedFromExternal;
 
             _accountsView = new AccountsView(_configService) { Dock = DockStyle.Fill, Visible = false };
+            _accountsView.AccountsChanged += () =>
+            {
+                _monthView.RefreshCalendarGrid();
+                _dayEventsView.ReloadEvents();
+                _agendaView.ReloadAgenda();
+                Log("[*] Accounts updated from Accounts tab");
+            };
             _settingsView = new SettingsView(_configService, _eventService) { Dock = DockStyle.Fill, Visible = false };
             _settingsView.SettingsSaved += () =>
             {
