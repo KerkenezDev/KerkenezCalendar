@@ -87,7 +87,17 @@ namespace KerkenezCalendar.UI.Dialogs
                     RecurrenceEnd = existingEvent.RecurrenceEnd,
                     NextOccurrence = existingEvent.NextOccurrence,
                     IsCompleted = existingEvent.IsCompleted,
-                    CreatedAt = existingEvent.CreatedAt
+                    CreatedAt = existingEvent.CreatedAt,
+                    Provider = existingEvent.Provider,
+                    RemoteEventId = existingEvent.RemoteEventId,
+                    RemoteCalendarId = existingEvent.RemoteCalendarId,
+                    RemoteHref = existingEvent.RemoteHref,
+                    RemoteETag = existingEvent.RemoteETag,
+                    LastSyncedUtc = existingEvent.LastSyncedUtc,
+                    UpdatedAtUtc = existingEvent.UpdatedAtUtc,
+                    SyncStatus = existingEvent.SyncStatus,
+                    SyncError = existingEvent.SyncError,
+                    IsReadOnly = existingEvent.IsReadOnly
                 }
                 : new CalendarEvent
                 {
@@ -443,30 +453,47 @@ namespace KerkenezCalendar.UI.Dialogs
 
             if (_isEditMode)
             {
-                var btnDelete = new Button
+                if (_event.IsReadOnly)
                 {
-                    Text = "🗑️ Delete Event",
-                    Dock = DockStyle.Left,
-                    AutoSize = true,
-                    Padding = new Padding((int)(12 * scale), (int)(5 * scale), (int)(12 * scale), (int)(5 * scale)),
-                    FlatStyle = FlatStyle.System,
-                    Font = new Font("Segoe UI", 9F),
-                    ForeColor = Color.FromArgb(192, 0, 0),
-                    Cursor = Cursors.Hand
-                };
-                btnDelete.Click += (s, e) =>
-                {
-                    string prompt = (_event.IsVirtualOccurrence || _event.IsRecurring)
-                        ? $"'{_event.Title}' is a recurring event. Are you sure you want to delete this event series?"
-                        : $"Are you sure you want to delete '{_event.Title}'?";
-                    var res = MessageBox.Show(this, prompt, "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
-                    if (res == DialogResult.Yes)
+                    _btnSave.Enabled = false;
+                    var lblReadOnly = new Label
                     {
-                        this.DialogResult = DialogResult.Abort;
-                        this.Close();
-                    }
-                };
-                bottomPanel.Controls.Add(btnDelete);
+                        Text = "🔒 Read-only calendar event (cannot edit or delete)",
+                        Dock = DockStyle.Left,
+                        AutoSize = true,
+                        Padding = new Padding(0, (int)(7 * scale), 0, 0),
+                        ForeColor = Color.FromArgb(120, 80, 0),
+                        Font = new Font("Segoe UI", 8.5F, FontStyle.Italic)
+                    };
+                    bottomPanel.Controls.Add(lblReadOnly);
+                }
+                else
+                {
+                    var btnDelete = new Button
+                    {
+                        Text = "🗑️ Delete Event",
+                        Dock = DockStyle.Left,
+                        AutoSize = true,
+                        Padding = new Padding((int)(12 * scale), (int)(5 * scale), (int)(12 * scale), (int)(5 * scale)),
+                        FlatStyle = FlatStyle.System,
+                        Font = new Font("Segoe UI", 9F),
+                        ForeColor = Color.FromArgb(192, 0, 0),
+                        Cursor = Cursors.Hand
+                    };
+                    btnDelete.Click += (s, e) =>
+                    {
+                        string prompt = (_event.IsVirtualOccurrence || _event.IsRecurring)
+                            ? $"'{_event.Title}' is a recurring event. Are you sure you want to delete this event series?"
+                            : $"Are you sure you want to delete '{_event.Title}'?";
+                        var res = MessageBox.Show(this, prompt, "Confirm Delete", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                        if (res == DialogResult.Yes)
+                        {
+                            this.DialogResult = DialogResult.Abort;
+                            this.Close();
+                        }
+                    };
+                    bottomPanel.Controls.Add(btnDelete);
+                }
             }
 
             this.Controls.Add(scrollPanel);
@@ -1129,6 +1156,28 @@ namespace KerkenezCalendar.UI.Dialogs
             _event.ColorTag = colorTag;
             _event.Location = _txtLocation.Text.Trim();
             _event.Description = _txtDescription.Text.Trim();
+            _event.UpdatedAtUtc = DateTime.UtcNow;
+
+            if (string.IsNullOrWhiteSpace(accountId))
+            {
+                _event.SyncStatus = "Local";
+                _event.SyncError = null;
+                _event.Provider = null;
+                _event.RemoteEventId = null;
+                _event.RemoteCalendarId = null;
+                _event.RemoteHref = null;
+                _event.RemoteETag = null;
+            }
+            else if (string.IsNullOrWhiteSpace(_event.RemoteEventId))
+            {
+                _event.SyncStatus = "PendingCreate";
+                _event.SyncError = null;
+            }
+            else
+            {
+                _event.SyncStatus = "PendingUpdate";
+                _event.SyncError = null;
+            }
 
             // Save recurrence settings
             var pattern = BuildPatternFromUI();

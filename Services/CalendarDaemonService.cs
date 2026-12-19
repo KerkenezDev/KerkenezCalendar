@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using KerkenezCalendar.Models;
+using KerkenezCalendar.Services.Cloud;
 
 namespace KerkenezCalendar.Services
 {
@@ -18,8 +19,11 @@ namespace KerkenezCalendar.Services
     {
         private readonly CalendarConfigService _configService;
         private readonly CalendarEventService _eventService;
+        private readonly CalendarSyncStore _syncStore;
+        private readonly CloudCalendarSyncService _syncService;
         private readonly HashSet<string> _notifiedReminderKeys = new HashSet<string>();
         private readonly object _stateLock = new object();
+        private int _syncInProgress;
 
         private List<CalendarEvent> _cachedEvents = new List<CalendarEvent>();
         private CalendarSettings _cachedSettings = new CalendarSettings();
@@ -41,6 +45,8 @@ namespace KerkenezCalendar.Services
         {
             _configService = configService ?? new CalendarConfigService();
             _eventService = eventService ?? new CalendarEventService(_configService);
+            _syncStore = new CalendarSyncStore();
+            _syncService = new CloudCalendarSyncService(_configService, _eventService, _syncStore);
         }
 
         public void Start()
@@ -134,36 +140,57 @@ namespace KerkenezCalendar.Services
         }
 
         /// <summary>
-        /// Executes synchronization with configured email accounts on predetermined minutes.
+        /// Executes cloud calendar synchronization with linked accounts on predetermined minutes.
+        /// Runs non-reentrantly on a background thread pool task so timer callbacks never block.
         /// </summary>
         public void PerformAccountSync(bool silent = true)
         {
             if (_isDisposed) return;
+            if (Interlocked.CompareExchange(ref _syncInProgress, 1, 0) != 0) return;
 
-            lock (_stateLock)
+            _ = Task.Run(async () =>
             {
                 try
                 {
                     _configService.LoadConfig();
-                    _eventService.LoadEvents();
+                    _syncStore.Reload();
 
-                    _cachedEvents = _eventService.GetAllEvents();
-                    _cachedSettings = _configService.Settings;
+                    var summary = await _syncService.SyncAllAccountsAsync();
 
-                    var accounts = _configService.GetAccounts();
-                    int activeAccounts = accounts.Count(a => a.IsEnabled);
-                    int totalEvents = _cachedEvents.Count;
+                    int activeAccounts;
+                    int totalEvents;
+                    lock (_stateLock)
+                    {
+                        _eventService.LoadEvents();
+                        _cachedEvents = _eventService.GetAllEvents();
+                        _cachedSettings = _configService.Settings;
 
-                    CheckDueRemindersAndScheduleNext();
+                        var accounts = _configService.GetAccounts();
+                        activeAccounts = summary.LinkedAccountsCount > 0
+                            ? summary.LinkedAccountsCount
+                            : accounts.Count(a => a.IsEnabled);
+                        totalEvents = _cachedEvents.Count;
+
+                        CheckDueRemindersAndScheduleNext();
+                    }
+
+                    if (summary.DataChanged)
+                    {
+                        CalendarEventService.SignalDataChanged();
+                    }
+
                     AccountsSynced?.Invoke(activeAccounts, totalEvents, silent);
                 }
                 catch (Exception ex)
                 {
-                    System.Diagnostics.Debug.WriteLine($"[CalendarDaemonService] Account sync error: {ex.Message}");
+                    CalendarLogBus.Log($"[!] Daemon cloud sync error: {ex.Message}");
                 }
-            }
-
-            NativeMethods.TrimWorkingSet();
+                finally
+                {
+                    Interlocked.Exchange(ref _syncInProgress, 0);
+                    NativeMethods.TrimWorkingSet();
+                }
+            });
         }
 
         private void InitializeFileWatcher()

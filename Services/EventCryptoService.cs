@@ -4,12 +4,14 @@ using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using KerkenezCalendar.Models;
 
 namespace KerkenezCalendar.Services
 {
     public static class EventCryptoService
     {
+        public const string EventsFileMutexName = @"Global\KerkenezCalendar_EventsFile_Mutex";
         private static readonly byte[] PrimaryEntropy = Encoding.UTF8.GetBytes("Kerkenez.SecureEvents.v1");
         private static readonly byte[] FallbackEntropy = Encoding.UTF8.GetBytes("Kerkenez.SecureAccounts.v1");
 
@@ -59,8 +61,19 @@ namespace KerkenezCalendar.Services
 
         public static bool SaveToEncryptedFile(string filePath, List<CalendarEvent> events)
         {
+            using var mutex = new Mutex(false, EventsFileMutexName);
+            bool acquired = false;
             try
             {
+                try
+                {
+                    acquired = mutex.WaitOne(TimeSpan.FromSeconds(5));
+                }
+                catch (AbandonedMutexException)
+                {
+                    acquired = true;
+                }
+
                 string? dir = Path.GetDirectoryName(filePath);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
                 {
@@ -71,17 +84,20 @@ namespace KerkenezCalendar.Services
                 string tempFile = filePath + ".tmp";
                 File.WriteAllBytes(tempFile, encryptedBytes);
 
-                if (File.Exists(filePath))
-                {
-                    File.Delete(filePath);
-                }
-                File.Move(tempFile, filePath);
+                File.Move(tempFile, filePath, overwrite: true);
                 return true;
             }
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"[EventCryptoService] Save error: {ex.Message}");
                 return false;
+            }
+            finally
+            {
+                if (acquired)
+                {
+                    try { mutex.ReleaseMutex(); } catch { }
+                }
             }
         }
 

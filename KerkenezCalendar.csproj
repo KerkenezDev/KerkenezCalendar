@@ -12,9 +12,9 @@
     <Title>Kerkenez Calendar</Title>
     <Product>Kerkenez Calendar</Product>
     <Description>Lightweight Win32 Desktop Calendar in the philosophy of Kerkenez Mail</Description>
-    <Version>1.0.0</Version>
-    <FileVersion>1.0.0.0</FileVersion>
-    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <Version>1.1.0</Version>
+    <FileVersion>1.1.0.0</FileVersion>
+    <AssemblyVersion>1.1.0.0</AssemblyVersion>
 
     <!-- Strip local machine path metadata from published binaries -->
     <Deterministic>true</Deterministic>
@@ -35,6 +35,11 @@
 
   <ItemGroup>
     <PackageReference Include="MailKit" Version="4.17.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AssemblyMetadata Include="GoogleOAuthClientId" Value="$(GoogleOAuthClientId)" Condition="'$(GoogleOAuthClientId)' != ''" />
+    <AssemblyMetadata Include="GoogleOAuthClientSecret" Value="$(GoogleOAuthClientSecret)" Condition="'$(GoogleOAuthClientSecret)' != ''" />
   </ItemGroup>
 
 </Project>

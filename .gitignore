@@ -26,3 +26,7 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 .DS_Store
+
+## Local build overrides and OAuth secrets
+Directory.Build.props
+client_secret*.json

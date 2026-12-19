@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -7,6 +8,7 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 using KerkenezCalendar.Models;
 using KerkenezCalendar.Services;
+using KerkenezCalendar.Services.Cloud;
 using KerkenezCalendar.UI.Controls;
 using KerkenezCalendar.UI.Dialogs;
 using KerkenezCalendar.UI.Tabs;
@@ -17,6 +19,16 @@ namespace KerkenezCalendar.UI
     {
         private readonly CalendarConfigService _configService;
         private readonly CalendarEventService _eventService;
+        private readonly CalendarSyncStore _syncStore;
+        private readonly CloudCalendarSyncService _syncService;
+        private readonly HashSet<string> _dismissedGooglePromptAccountIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private bool _isSyncing;
+
+        // Lazy Google Calendar link prompt banner (allocated only when unlinked Gmail exists)
+        private Panel? _pnlGoogleLinkBanner;
+        private Label? _lblGoogleBannerText;
+        private Button? _btnGoogleBannerConnect;
+        private Action<string>? _logBusHandler;
 
         private SidebarNav _sidebar = null!;
         private Panel _contentPanel = null!;
@@ -37,15 +49,29 @@ namespace KerkenezCalendar.UI
         private SettingsView _settingsView = null!;
         private LogsView _logsView = null!;
 
-        public MainForm(CalendarConfigService? configService = null, CalendarEventService? eventService = null)
+        public MainForm(
+            CalendarConfigService? configService = null,
+            CalendarEventService? eventService = null,
+            CalendarSyncStore? syncStore = null,
+            CloudCalendarSyncService? syncService = null)
         {
             this.AutoScaleMode = AutoScaleMode.Dpi;
 
             _configService = configService ?? new CalendarConfigService();
             _eventService = eventService ?? new CalendarEventService(_configService);
+            _syncStore = syncStore ?? new CalendarSyncStore();
+            _syncService = syncService ?? new CloudCalendarSyncService(_configService, _eventService, _syncStore);
 
             InitializeComponent();
             WireEvents();
+
+            _logBusHandler = msg => _logsView?.AppendLog(msg);
+            CalendarLogBus.MessageLogged += _logBusHandler;
+
+            foreach (var existing in CalendarLogBus.GetBufferedLogs())
+            {
+                _logsView.AppendLog(existing);
+            }
 
             this.Shown += (s, e) =>
             {
@@ -70,6 +96,10 @@ namespace KerkenezCalendar.UI
                     CalendarDaemonHelper.StopDaemon();
                     Log("[*] Background tray daemon is disabled");
                 }
+
+                CheckUnlinkedGmailAccountsLightweight();
+
+                _ = RunCloudSyncAsync(silentIfNoneLinked: true);
 
                 if (_configService.IsFirstInstallation)
                 {
@@ -183,11 +213,13 @@ namespace KerkenezCalendar.UI
             _agendaView = new AgendaView(_eventService, _configService) { Dock = DockStyle.Fill, Visible = false };
             _agendaView.EventSelected += OnEventSelectedFromExternal;
 
-            _accountsView = new AccountsView(_configService) { Dock = DockStyle.Fill, Visible = false };
+            _accountsView = new AccountsView(_configService, _syncStore, _syncService, _eventService) { Dock = DockStyle.Fill, Visible = false };
             _accountsView.AccountsChanged += () =>
             {
+                _syncStore.Reload();
                 _monthView.RefreshCalendarGrid();
                 _dayEventsView.ReloadEvents();
+                _chosenEventView.RefreshDisplay();
                 _agendaView.ReloadAgenda();
                 Log("[*] Accounts updated from Accounts tab");
             };
@@ -213,6 +245,12 @@ namespace KerkenezCalendar.UI
 
             this.FormClosing += (s, e) =>
             {
+                if (_logBusHandler != null)
+                {
+                    CalendarLogBus.MessageLogged -= _logBusHandler;
+                    _logBusHandler = null;
+                }
+
                 _configService.Settings.WindowWidth = this.Width;
                 _configService.Settings.WindowHeight = this.Height;
                 _configService.SaveConfig();
@@ -327,8 +365,15 @@ namespace KerkenezCalendar.UI
             // Day events view delete
             _dayEventsView.DeleteEventRequested += ev => ConfirmAndDeleteEvent(ev);
 
-            // Chosen event view delete
+            // Chosen event view delete & quick-add push
             _chosenEventView.DeleteRequested += ev => ConfirmAndDeleteEvent(ev);
+            _chosenEventView.QuickEventAdded += ev =>
+            {
+                if (!string.IsNullOrWhiteSpace(ev.AccountId))
+                {
+                    _ = PushCreatedEventAsync(ev);
+                }
+            };
 
             // Agenda view actions
             _agendaView.EditRequested += ev => OpenEditEventDialog(ev);
@@ -355,36 +400,273 @@ namespace KerkenezCalendar.UI
             };
         }
 
-        private void OnSyncAccountsRequested()
+        private async void OnSyncAccountsRequested()
         {
+            await RunCloudSyncAsync(silentIfNoneLinked: false);
+        }
+
+        private async Task RunCloudSyncAsync(bool silentIfNoneLinked)
+        {
+            if (_isSyncing) return;
+            _isSyncing = true;
+
             try
             {
                 _configService.LoadConfig();
+                _syncStore.Reload();
+
+                if (!silentIfNoneLinked)
+                {
+                    _lblStatus.Text = "Syncing cloud calendars...";
+                }
+
+                var summary = await _syncService.SyncAllAccountsAsync();
+
                 _eventService.LoadEvents();
+                RefreshAllCalendarViews();
 
-                var accounts = _configService.GetAccounts();
-                int activeAccounts = accounts.Count(a => a.IsEnabled);
-                int totalEvents = _eventService.GetAllEvents().Count;
-
-                _monthView.RefreshCalendarGrid();
-                _dayEventsView.ReloadEvents();
-                _chosenEventView.RefreshDisplay();
-                _agendaView.ReloadAgenda();
-                UpdateStatusMetrics();
-
-                CalendarEventService.SignalDataChanged();
-
-                _lblStatus.Text = $"Synced with accounts • {activeAccounts} active accounts • {totalEvents} events loaded";
+                if (summary.LinkedAccountsCount == 0)
+                {
+                    if (!silentIfNoneLinked)
+                    {
+                        var accounts = _configService.GetAccounts();
+                        int activeAccounts = accounts.Count(a => a.IsEnabled);
+                        int totalEvents = _eventService.GetAllEvents().Count;
+                        _lblStatus.Text = $"No cloud calendars linked • {activeAccounts} email account(s) • {totalEvents} local event(s)";
+                    }
+                }
+                else
+                {
+                    _lblStatus.Text = summary.FailedAccounts > 0
+                        ? $"Cloud sync finished with warnings • {summary.SyncedAccounts} ok, {summary.FailedAccounts} failed • pulled {summary.TotalPulled}, pushed {summary.TotalPushed}"
+                        : $"Cloud sync complete • {summary.SyncedAccounts} account(s) • pulled {summary.TotalPulled}, pushed {summary.TotalPushed}";
+                }
             }
             catch (Exception ex)
             {
-                MessageBox.Show(this, $"Failed to sync accounts: {ex.Message}", "Sync Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                Log($"[!] Cloud sync error: {ex.Message}");
+                if (!silentIfNoneLinked)
+                {
+                    _lblStatus.Text = $"Sync error: {ex.Message}";
+                }
+            }
+            finally
+            {
+                _isSyncing = false;
+            }
+        }
+
+        private void RefreshAllCalendarViews()
+        {
+            if (this.IsDisposed) return;
+            if (this.InvokeRequired)
+            {
+                this.BeginInvoke(new Action(RefreshAllCalendarViews));
+                return;
+            }
+
+            _monthView.RefreshCalendarGrid();
+            _dayEventsView.ReloadEvents();
+            _chosenEventView.RefreshDisplay();
+            _agendaView.ReloadAgenda();
+            UpdateStatusMetrics();
+        }
+
+        private List<EmailAccount> GetUnlinkedGmailAccounts()
+        {
+            return _configService.GetAccounts()
+                .Where(a => a.IsEnabled &&
+                            CalendarSyncStore.IsGmailAccount(a) &&
+                            !_syncStore.HasLinkedGoogleCalendar(a.Id) &&
+                            !_dismissedGooglePromptAccountIds.Contains(a.Id))
+                .ToList();
+        }
+
+        /// <summary>
+        /// Lightweight check executed when the app opens or returns to the Calendar tab.
+        /// Allocates the link banner lazily only when at least one enabled Gmail account lacks
+        /// a linked Google Calendar token in calendar_sync.dat.
+        /// </summary>
+        private void CheckUnlinkedGmailAccountsLightweight()
+        {
+            try
+            {
+                _syncStore.Reload();
+                var unlinked = GetUnlinkedGmailAccounts();
+                if (unlinked.Count == 0)
+                {
+                    if (_pnlGoogleLinkBanner != null)
+                    {
+                        _pnlGoogleLinkBanner.Visible = false;
+                    }
+                    return;
+                }
+
+                EnsureGoogleLinkBannerCreated();
+                string emailsPreview = string.Join(", ", unlinked.Take(3).Select(a => a.Email));
+                if (unlinked.Count > 3) emailsPreview += $" +{unlinked.Count - 3} more";
+
+                _lblGoogleBannerText!.Text =
+                    $"Google Calendar is not linked for {unlinked.Count} Gmail account{(unlinked.Count == 1 ? "" : "s")} ({emailsPreview}). Sign in via browser to enable two-way calendar sync.";
+                _pnlGoogleLinkBanner!.Visible = true;
+                _pnlGoogleLinkBanner.BringToFront();
+                _mainSplit.BringToFront();
+            }
+            catch (Exception ex)
+            {
+                Log($"[!] Google Calendar link check error: {ex.Message}");
+            }
+        }
+
+        private void EnsureGoogleLinkBannerCreated()
+        {
+            if (_pnlGoogleLinkBanner != null) return;
+
+            float scale = this.DeviceDpi / 96f;
+            _pnlGoogleLinkBanner = new Panel
+            {
+                Dock = DockStyle.Top,
+                Height = (int)(40 * scale),
+                BackColor = Color.FromArgb(255, 248, 225),
+                Padding = new Padding((int)(12 * scale), (int)(5 * scale), (int)(12 * scale), (int)(5 * scale)),
+                Visible = false
+            };
+
+            _pnlGoogleLinkBanner.Paint += (s, e) =>
+            {
+                using var p = new Pen(Color.FromArgb(240, 210, 140), 1);
+                e.Graphics.DrawLine(p, 0, _pnlGoogleLinkBanner.Height - 1, _pnlGoogleLinkBanner.Width, _pnlGoogleLinkBanner.Height - 1);
+            };
+
+            var btnFlow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoSize = true,
+                Margin = new Padding(0)
+            };
+
+            _btnGoogleBannerConnect = new Button
+            {
+                Text = "🔗 Connect Google Calendar",
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding((int)(8 * scale), (int)(2 * scale), (int)(8 * scale), (int)(2 * scale)),
+                Margin = new Padding(0, 0, (int)(6 * scale), 0),
+                FlatStyle = FlatStyle.System,
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            _btnGoogleBannerConnect.Click += (s, e) =>
+            {
+                _sidebar.SelectedIndex = 2; // Open Accounts tab and highlight unlinked Connect Calendar buttons
+                this.BeginInvoke(new Action(() => _accountsView.HighlightUnlinkedCalendarButtons(waves: 3)));
+            };
+
+            var btnLater = new Button
+            {
+                Text = "Later",
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding((int)(8 * scale), (int)(2 * scale), (int)(8 * scale), (int)(2 * scale)),
+                Margin = new Padding(0),
+                FlatStyle = FlatStyle.System,
+                Font = new Font("Segoe UI", 8.5F),
+                Cursor = Cursors.Hand
+            };
+            btnLater.Click += (s, e) =>
+            {
+                foreach (var acc in GetUnlinkedGmailAccounts())
+                {
+                    _dismissedGooglePromptAccountIds.Add(acc.Id);
+                }
+                if (_pnlGoogleLinkBanner != null) _pnlGoogleLinkBanner.Visible = false;
+            };
+
+            btnFlow.Controls.Add(_btnGoogleBannerConnect);
+            btnFlow.Controls.Add(btnLater);
+
+            _lblGoogleBannerText = new Label
+            {
+                Dock = DockStyle.Fill,
+                AutoEllipsis = true,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Color.FromArgb(110, 70, 0),
+                Font = new Font("Segoe UI", 8.5F, FontStyle.Regular)
+            };
+
+            _pnlGoogleLinkBanner.Controls.Add(_lblGoogleBannerText);
+            _pnlGoogleLinkBanner.Controls.Add(btnFlow);
+
+            _calendarTabContainer.Controls.Add(_pnlGoogleLinkBanner);
+            _mainSplit.BringToFront();
+        }
+
+        private async Task PushCreatedEventAsync(CalendarEvent ev)
+        {
+            var (_, msg) = await _syncService.PushEventCreatedAsync(ev);
+            if (!this.IsDisposed)
+            {
+                this.BeginInvoke(new Action(() =>
+                {
+                    if (_chosenEventView.CurrentEvent?.Id == ev.Id)
+                    {
+                        var refreshed = _eventService.GetEventById(ev.Id) ?? ev;
+                        _chosenEventView.SetEvent(refreshed);
+                    }
+                    _lblStatus.Text = msg;
+                }));
+            }
+        }
+
+        private async Task PushUpdatedEventAsync(
+            CalendarEvent ev,
+            string? prevAccountId,
+            string? prevRemoteCalId,
+            string? prevRemoteEventId,
+            string? prevRemoteHref,
+            string? prevProvider)
+        {
+            var (_, msg) = await _syncService.PushEventUpdatedAsync(
+                ev, prevAccountId, prevRemoteCalId, prevRemoteEventId, prevRemoteHref, prevProvider);
+            if (!this.IsDisposed)
+            {
+                this.BeginInvoke(new Action(() =>
+                {
+                    if (_chosenEventView.CurrentEvent?.Id == ev.Id)
+                    {
+                        var refreshed = _eventService.GetEventById(ev.Id) ?? ev;
+                        _chosenEventView.SetEvent(refreshed);
+                    }
+                    _lblStatus.Text = msg;
+                }));
+            }
+        }
+
+        private async Task PushDeletedEventAsync(CalendarEvent ev)
+        {
+            var (_, msg) = await _syncService.PushEventDeletedAsync(ev);
+            if (!this.IsDisposed)
+            {
+                this.BeginInvoke(new Action(() =>
+                {
+                    _lblStatus.Text = msg;
+                }));
             }
         }
 
         private void ConfirmAndDeleteEvent(CalendarEvent ev)
         {
+            if (ev.IsReadOnly)
+            {
+                MessageBox.Show(this, "This event belongs to a read-only calendar and cannot be deleted.", "Read-Only Calendar", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+
             string targetId = (!string.IsNullOrEmpty(ev.MasterEventId)) ? ev.MasterEventId : ev.Id;
+            CalendarEvent snapshot = _eventService.GetEventById(targetId) ?? ev;
             string prompt = (ev.IsVirtualOccurrence || ev.IsRecurring)
                 ? $"'{ev.Title}' is a recurring event. Are you sure you want to delete this event series?"
                 : $"Are you sure you want to delete '{ev.Title}'?";
@@ -401,6 +683,11 @@ namespace KerkenezCalendar.UI
                 _monthView.RefreshCalendarGrid();
                 _agendaView.ReloadAgenda();
                 UpdateStatusMetrics();
+
+                if (!string.IsNullOrWhiteSpace(snapshot.AccountId) && !string.IsNullOrWhiteSpace(snapshot.RemoteEventId))
+                {
+                    _ = PushDeletedEventAsync(snapshot);
+                }
             }
         }
 
@@ -423,6 +710,11 @@ namespace KerkenezCalendar.UI
                 _chosenEventView.SetEvent(dlg.ResultEvent);
                 _agendaView.ReloadAgenda();
                 UpdateStatusMetrics();
+
+                if (!string.IsNullOrWhiteSpace(dlg.ResultEvent.AccountId))
+                {
+                    _ = PushCreatedEventAsync(dlg.ResultEvent);
+                }
             }
         }
 
@@ -438,6 +730,12 @@ namespace KerkenezCalendar.UI
                 }
             }
 
+            string? prevAccountId = targetEvent.AccountId;
+            string? prevRemoteCalId = targetEvent.RemoteCalendarId;
+            string? prevRemoteEventId = targetEvent.RemoteEventId;
+            string? prevRemoteHref = targetEvent.RemoteHref;
+            string? prevProvider = targetEvent.Provider;
+
             using var dlg = new EventEditDialog(_configService, targetEvent);
             var res = dlg.ShowDialog(this);
             if (res == DialogResult.OK)
@@ -448,6 +746,11 @@ namespace KerkenezCalendar.UI
                 _chosenEventView.SetEvent(dlg.ResultEvent);
                 _agendaView.ReloadAgenda();
                 UpdateStatusMetrics();
+
+                if (!string.IsNullOrWhiteSpace(dlg.ResultEvent.AccountId) || !string.IsNullOrWhiteSpace(prevRemoteEventId))
+                {
+                    _ = PushUpdatedEventAsync(dlg.ResultEvent, prevAccountId, prevRemoteCalId, prevRemoteEventId, prevRemoteHref, prevProvider);
+                }
             }
             else if (res == DialogResult.Abort)
             {
@@ -461,6 +764,11 @@ namespace KerkenezCalendar.UI
                 _monthView.RefreshCalendarGrid();
                 _agendaView.ReloadAgenda();
                 UpdateStatusMetrics();
+
+                if (!string.IsNullOrWhiteSpace(prevAccountId) && !string.IsNullOrWhiteSpace(prevRemoteEventId))
+                {
+                    _ = PushDeletedEventAsync(targetEvent);
+                }
             }
         }
 
@@ -472,13 +780,15 @@ namespace KerkenezCalendar.UI
             _settingsView.Visible = (index == 3);
             _logsView.Visible = (index == 4);
 
+            if (index == 0) CheckUnlinkedGmailAccountsLightweight();
             if (index == 1) _agendaView.ReloadAgenda();
             if (index == 2) _accountsView.LoadAccounts();
+            if (index != 2) _accountsView.StopConnectButtonPulse();
         }
 
         public void Log(string message)
         {
-            _logsView?.AppendLog(message);
+            CalendarLogBus.Log(message);
         }
 
         private void UpdateStatusStrip(string status, string metrics)

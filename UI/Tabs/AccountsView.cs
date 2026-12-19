@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using KerkenezCalendar.Models;
 using KerkenezCalendar.Services;
+using KerkenezCalendar.Services.Cloud;
+using KerkenezCalendar.UI.Controls;
 using KerkenezCalendar.UI.Dialogs;
 
 namespace KerkenezCalendar.UI.Tabs
@@ -12,6 +15,9 @@ namespace KerkenezCalendar.UI.Tabs
     public class AccountsView : UserControl
     {
         private readonly CalendarConfigService _configService;
+        private readonly CalendarEventService? _eventService;
+        private readonly CalendarSyncStore _syncStore;
+        private readonly CloudCalendarSyncService? _syncService;
         private readonly ImapService _imapService;
 
         private FlowLayoutPanel _pnlCards = null!;
@@ -20,12 +26,20 @@ namespace KerkenezCalendar.UI.Tabs
         private Button _btnTestAll = null!;
         private Button _btnBottomAdd = null!;
         private Label _lblEmpty = null!;
+        private readonly List<PulseButtonHost> _unlinkedCalendarPulseHosts = new List<PulseButtonHost>();
 
         public event Action? AccountsChanged;
 
-        public AccountsView(CalendarConfigService configService)
+        public AccountsView(
+            CalendarConfigService configService,
+            CalendarSyncStore? syncStore = null,
+            CloudCalendarSyncService? syncService = null,
+            CalendarEventService? eventService = null)
         {
             _configService = configService;
+            _eventService = eventService;
+            _syncStore = syncStore ?? new CalendarSyncStore();
+            _syncService = syncService;
             _imapService = new ImapService();
 
             InitializeComponent();
@@ -40,7 +54,6 @@ namespace KerkenezCalendar.UI.Tabs
 
             float scale = this.DeviceDpi / 96f;
 
-            // Header container holding action bar and info banner to guarantee zero clipping
             int topBarHeight = (int)(52 * scale);
             int bannerHeight = (int)(34 * scale);
 
@@ -51,7 +64,6 @@ namespace KerkenezCalendar.UI.Tabs
                 BackColor = Color.White
             };
 
-            // 1. Top Action Toolbar
             var topPanel = new Panel
             {
                 Dock = DockStyle.Top,
@@ -68,7 +80,7 @@ namespace KerkenezCalendar.UI.Tabs
 
             _lblTitle = new Label
             {
-                Text = "Configured Email Accounts (Shared)",
+                Text = "Configured Email & Calendar Accounts",
                 Dock = DockStyle.Left,
                 AutoSize = true,
                 Font = new Font("Segoe UI", 11F, FontStyle.Bold),
@@ -120,7 +132,6 @@ namespace KerkenezCalendar.UI.Tabs
             topPanel.Controls.Add(_lblTitle);
             topPanel.Controls.Add(rightActions);
 
-            // 2. Information banner explaining shared accounts.dat
             var infoBanner = new Panel
             {
                 Dock = DockStyle.Fill,
@@ -136,9 +147,9 @@ namespace KerkenezCalendar.UI.Tabs
 
             var lblInfoText = new Label
             {
-                Text = "🔒 kerkenez apps uses shared accounts in %APPDATA%\\Kerkenez\\accounts.dat",
+                Text = "🔒 Accounts are shared via %APPDATA%\\Kerkenez\\accounts.dat • Calendar tokens are isolated & AES-256-GCM + DPAPI encrypted in calendar_sync.dat",
                 Dock = DockStyle.Fill,
-                Font = new Font("Segoe UI", 8.5F, FontStyle.Regular),
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Regular),
                 ForeColor = Color.FromArgb(0, 102, 204),
                 TextAlign = ContentAlignment.MiddleLeft
             };
@@ -149,7 +160,6 @@ namespace KerkenezCalendar.UI.Tabs
             topPanel.BringToFront();
             infoBanner.BringToFront();
 
-            // Card container
             _pnlCards = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -217,8 +227,42 @@ namespace KerkenezCalendar.UI.Tabs
             }
         }
 
+        public void StopConnectButtonPulse()
+        {
+            foreach (var host in _unlinkedCalendarPulseHosts)
+            {
+                if (!host.IsDisposed)
+                {
+                    host.StopPulse();
+                }
+            }
+        }
+
+        public void HighlightUnlinkedCalendarButtons(int waves = 3)
+        {
+            if (_unlinkedCalendarPulseHosts.Count == 0) return;
+
+            Control? firstCard = _unlinkedCalendarPulseHosts[0].Parent?.Parent;
+            if (firstCard != null && !firstCard.IsDisposed)
+            {
+                try { _pnlCards.ScrollControlIntoView(firstCard); } catch { }
+            }
+
+            foreach (var host in _unlinkedCalendarPulseHosts)
+            {
+                if (!host.IsDisposed)
+                {
+                    host.StartPulse(waves);
+                }
+            }
+        }
+
         public void LoadAccounts()
         {
+            StopConnectButtonPulse();
+            _unlinkedCalendarPulseHosts.Clear();
+
+            _syncStore.Reload();
             _pnlCards.SuspendLayout();
             _pnlCards.Controls.Clear();
 
@@ -241,7 +285,6 @@ namespace KerkenezCalendar.UI.Tabs
                 }
             }
 
-            // Always provide prominent bottom Add button
             int addBtnWidth = Math.Max((int)(460 * scale), _pnlCards.ClientSize.Width - (int)(32 * scale));
             _btnBottomAdd.Width = addBtnWidth;
             _pnlCards.Controls.Add(_btnBottomAdd);
@@ -249,29 +292,73 @@ namespace KerkenezCalendar.UI.Tabs
             _pnlCards.ResumeLayout(true);
         }
 
-        private static string FormatConnectionStatus(string? status)
+        private static string FormatMailStatus(string? status)
         {
             if (string.IsNullOrWhiteSpace(status) || status.Equals("Untested", StringComparison.OrdinalIgnoreCase))
-            {
                 return "Untested";
-            }
             if (status.StartsWith("Connected", StringComparison.OrdinalIgnoreCase))
-            {
                 return status;
-            }
             if (status.StartsWith("Failed", StringComparison.OrdinalIgnoreCase))
-            {
                 return "Failed";
-            }
             return status;
+        }
+
+        private (string Text, Color Color) BuildCalendarStatusLine(EmailAccount account, AccountSyncState? syncState)
+        {
+            if (CalendarSyncStore.IsGmailAccount(account))
+            {
+                if (syncState != null && syncState.IsLinked)
+                {
+                    string last = syncState.LastSyncUtc.HasValue
+                        ? $" • Last synced {syncState.LastSyncUtc.Value.ToLocalTime():HH:mm}"
+                        : "";
+                    string suffix = !string.IsNullOrWhiteSpace(syncState.LastSyncError) ? " (sync error)" : "";
+                    return ($"Calendar: Google Calendar linked ({syncState.Calendars.Count(c => c.SyncEnabled)} cal){last}{suffix}",
+                        !string.IsNullOrWhiteSpace(syncState.LastSyncError) ? Color.DarkOrange : Color.FromArgb(16, 124, 65));
+                }
+                return ("Calendar: Google Calendar not linked — click 'Link Calendar' to sign in via browser", Color.FromArgb(180, 95, 0));
+            }
+
+            if (CalendarSyncStore.IsOutlookAccount(account))
+            {
+                if (syncState != null && syncState.LastSyncUtc.HasValue)
+                {
+                    string last = syncState.LastSyncUtc.Value.ToLocalTime().ToString("HH:mm");
+                    string suffix = !string.IsNullOrWhiteSpace(syncState.LastSyncError) ? " (sync error)" : "";
+                    int calCount = syncState.Calendars.Count(c => c.SyncEnabled);
+                    return ($"Calendar: Outlook (Microsoft Graph) • Synced ({calCount} cal) • Last synced {last}{suffix}",
+                        !string.IsNullOrWhiteSpace(syncState.LastSyncError) ? Color.DarkOrange : Color.FromArgb(16, 124, 65));
+                }
+                if (account.IsOutlookOAuth && !string.IsNullOrWhiteSpace(account.EncryptedRefreshToken))
+                {
+                    return ("Calendar: Outlook (Microsoft Graph) • Ready (uses Outlook OAuth)", Color.FromArgb(16, 124, 65));
+                }
+                return ("Calendar: Outlook OAuth sign-in required", Color.FromArgb(180, 95, 0));
+            }
+
+            // CalDAV (iCloud, Yahoo, Custom)
+            if (syncState != null && syncState.IsLinked)
+            {
+                string last = syncState.LastSyncUtc.HasValue
+                    ? $" • Last synced {syncState.LastSyncUtc.Value.ToLocalTime():HH:mm}"
+                    : "";
+                return ($"Calendar: CalDAV configured ({syncState.CalDavUrl}){last}", Color.FromArgb(16, 124, 65));
+            }
+            return ("Calendar: CalDAV not configured — click 'CalDAV' to set server URL", Color.FromArgb(110, 115, 125));
         }
 
         private Panel CreateAccountCard(EmailAccount account, int width, float scale)
         {
+            var syncState = _syncStore.GetAccountState(account.Id);
+            bool isGmail = CalendarSyncStore.IsGmailAccount(account);
+            bool isOutlook = CalendarSyncStore.IsOutlookAccount(account);
+            bool isCalDav = !isGmail && !isOutlook;
+            bool isLinked = syncState != null && syncState.IsLinked;
+
             var card = new Panel
             {
                 Width = width,
-                Height = (int)(84 * scale),
+                Height = (int)(108 * scale),
                 Margin = new Padding(0, 0, 0, (int)(10 * scale)),
                 BackColor = Color.White,
                 Padding = new Padding((int)(12 * scale), (int)(6 * scale), (int)(12 * scale), (int)(6 * scale))
@@ -283,7 +370,6 @@ namespace KerkenezCalendar.UI.Tabs
                 e.Graphics.DrawRectangle(p, 0, 0, card.Width - 1, card.Height - 1);
             };
 
-            // Left: Enable checkbox + Name & Email
             var chkEnabled = new CheckBox
             {
                 Checked = account.IsEnabled,
@@ -303,7 +389,7 @@ namespace KerkenezCalendar.UI.Tabs
                 ForeColor = account.IsEnabled ? Color.FromArgb(30, 30, 30) : Color.FromArgb(140, 140, 140),
                 AutoSize = true,
                 Left = textLeft,
-                Top = (int)(10 * scale)
+                Top = (int)(8 * scale)
             };
 
             var lblEmail = new Label
@@ -313,19 +399,30 @@ namespace KerkenezCalendar.UI.Tabs
                 ForeColor = account.IsEnabled ? Color.FromArgb(70, 75, 82) : Color.FromArgb(160, 160, 160),
                 AutoSize = true,
                 Left = textLeft,
-                Top = (int)(32 * scale)
+                Top = (int)(30 * scale)
             };
 
             string providerTag = account.IsOutlookOAuth ? " [Outlook OAuth]" : "";
-            var lblStatus = new Label
+            var lblMailStatus = new Label
             {
-                Text = $"{account.Host}:{account.Port}{providerTag} • Status: {FormatConnectionStatus(account.ConnectionStatus)}",
-                Font = new Font("Segoe UI", 8.25F, FontStyle.Regular),
+                Text = $"Mail (IMAP): {account.Host}:{account.Port}{providerTag} • {FormatMailStatus(account.ConnectionStatus)}",
+                Font = new Font("Segoe UI", 8.0F, FontStyle.Regular),
                 ForeColor = account.ConnectionStatus.StartsWith("Connected", StringComparison.OrdinalIgnoreCase) ? Color.DarkGreen :
                             account.ConnectionStatus.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) ? Color.Red : Color.FromArgb(120, 120, 120),
                 AutoSize = true,
                 Left = textLeft,
-                Top = (int)(54 * scale)
+                Top = (int)(52 * scale)
+            };
+
+            var (calText, calColor) = BuildCalendarStatusLine(account, syncState);
+            var lblCalStatus = new Label
+            {
+                Text = calText,
+                Font = new Font("Segoe UI", 8.25F, FontStyle.Bold),
+                ForeColor = calColor,
+                AutoSize = true,
+                Left = textLeft,
+                Top = (int)(74 * scale)
             };
 
             chkEnabled.CheckedChanged += (s, e) =>
@@ -357,7 +454,7 @@ namespace KerkenezCalendar.UI.Tabs
                 AccountsChanged?.Invoke();
             };
 
-            // Right: Action buttons
+            int haloPad = Math.Max(6, (int)Math.Ceiling(8f * scale));
             var pnlActions = new FlowLayoutPanel
             {
                 Dock = DockStyle.Right,
@@ -365,51 +462,187 @@ namespace KerkenezCalendar.UI.Tabs
                 WrapContents = false,
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Padding = new Padding(0, (int)(14 * scale), 0, 0)
+                Padding = new Padding(0, Math.Max(0, (int)(16 * scale) - haloPad), 0, 0)
             };
 
-            var btnTest = new Button
+            var actionTips = new ToolTip();
+
+            // Provider-specific calendar buttons
+            if (isGmail)
             {
-                Text = "⚡ Test",
-                UseMnemonic = false,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Padding = new Padding((int)(10 * scale), (int)(4 * scale), (int)(10 * scale), (int)(4 * scale)),
-                Margin = new Padding(0, 0, (int)(6 * scale), 0),
-                FlatStyle = FlatStyle.System,
-                Cursor = Cursors.Hand
-            };
+                if (!isLinked)
+                {
+                    var btnLink = new Button
+                    {
+                        Text = "🔗 Link Calendar",
+                        UseMnemonic = false,
+                        AutoSize = true,
+                        AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                        Padding = new Padding((int)(9 * scale), (int)(4 * scale), (int)(9 * scale), (int)(4 * scale)),
+                        Margin = new Padding(0),
+                        FlatStyle = FlatStyle.System,
+                        Font = new Font("Segoe UI", 8.5F, FontStyle.Bold),
+                        Cursor = Cursors.Hand
+                    };
+                    var pulseHost = new PulseButtonHost(btnLink, scale)
+                    {
+                        Margin = new Padding(0, 0, Math.Max(0, (int)(6 * scale) - haloPad), 0)
+                    };
+                    if (account.IsEnabled)
+                    {
+                        _unlinkedCalendarPulseHosts.Add(pulseHost);
+                    }
+                    btnLink.Click += async (s, e) =>
+                    {
+                        pulseHost.StopPulse();
+                        btnLink.Enabled = false;
+                        lblCalStatus.ForeColor = Color.DarkOrange;
+                        lblCalStatus.Text = "Calendar: Waiting for Google browser sign-in...";
+                        bool linked = await LinkGoogleCalendarAsync(account);
+                        LoadAccounts();
+                        AccountsChanged?.Invoke();
+                        if (linked && _unlinkedCalendarPulseHosts.Count > 0)
+                        {
+                            this.BeginInvoke(new Action(() => HighlightUnlinkedCalendarButtons(waves: 1)));
+                        }
+                    };
+                    actionTips.SetToolTip(btnLink, "Sign in with Google to enable two-way calendar sync");
+                    pnlActions.Controls.Add(pulseHost);
+                }
+                else
+                {
+                    var btnSyncNow = CreateActionButton("🔄 Sync", scale, haloPad);
+                    btnSyncNow.Click += async (s, e) =>
+                    {
+                        btnSyncNow.Enabled = false;
+                        lblCalStatus.ForeColor = Color.DarkOrange;
+                        lblCalStatus.Text = "Calendar: Syncing Google Calendar...";
+                        await SyncSingleAccountAsync(account);
+                        LoadAccounts();
+                        AccountsChanged?.Invoke();
+                    };
+                    actionTips.SetToolTip(btnSyncNow, "Sync Google Calendar now");
+                    pnlActions.Controls.Add(btnSyncNow);
+                }
+            }
+            else if (isOutlook)
+            {
+                var btnSyncOutlook = CreateActionButton("🔄 Sync", scale, haloPad);
+                btnSyncOutlook.Click += async (s, e) =>
+                {
+                    btnSyncOutlook.Enabled = false;
+                    lblCalStatus.ForeColor = Color.DarkOrange;
+                    lblCalStatus.Text = "Calendar: Syncing Outlook Calendar...";
+
+                    var report = _syncService != null ? await _syncService.SyncAccountAsync(account) : null;
+                    if (report != null && !report.Success && OutlookCalendarOAuthService.RequiresInteractiveConsent(report.ErrorMessage))
+                    {
+                        var consent = MessageBox.Show(
+                            this,
+                            $"Microsoft requires one-time consent for Calendar access (Calendars.ReadWrite) on '{account.Email}'.\n\nOpen browser to grant permission now?",
+                            "Outlook Calendar Consent",
+                            MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Information);
+                        if (consent == DialogResult.Yes)
+                        {
+                            var (ok, err, tokens) = await OutlookCalendarOAuthService.SignInAsync(account.Email);
+                            if (ok && tokens != null)
+                            {
+                                _syncStore.SaveAccountState(new AccountSyncState
+                                {
+                                    AccountId = account.Id,
+                                    Provider = "MicrosoftGraph",
+                                    LinkedEmail = string.IsNullOrWhiteSpace(tokens.Email) ? account.Email : tokens.Email,
+                                    AccessToken = tokens.AccessToken,
+                                    RefreshToken = tokens.RefreshToken,
+                                    AccessTokenExpiresUtc = DateTime.UtcNow.AddSeconds(tokens.ExpiresIn),
+                                    LastRefreshedUtc = DateTime.UtcNow
+                                });
+                                await SyncSingleAccountAsync(account);
+                            }
+                            else
+                            {
+                                CalendarLogBus.Log($"[!] Outlook Calendar consent failed for {account.Email}: {err}");
+                                MessageBox.Show(this, err ?? "Microsoft Calendar sign-in failed.", "Outlook Calendar", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+                        }
+                    }
+
+                    LoadAccounts();
+                    AccountsChanged?.Invoke();
+                };
+                actionTips.SetToolTip(btnSyncOutlook, "Sync Outlook Calendar via Microsoft Graph");
+                pnlActions.Controls.Add(btnSyncOutlook);
+            }
+            else if (isCalDav)
+            {
+                var btnCalDav = CreateActionButton("⚙ CalDAV", scale, haloPad);
+                btnCalDav.Click += async (s, e) =>
+                {
+                    await ConfigureCalDavAsync(account, syncState);
+                    LoadAccounts();
+                    AccountsChanged?.Invoke();
+                };
+                actionTips.SetToolTip(btnCalDav, "Configure CalDAV server URL and test discovery");
+                pnlActions.Controls.Add(btnCalDav);
+
+                if (isLinked)
+                {
+                    var btnSyncCalDav = CreateActionButton("🔄 Sync", scale, haloPad);
+                    btnSyncCalDav.Click += async (s, e) =>
+                    {
+                        btnSyncCalDav.Enabled = false;
+                        lblCalStatus.ForeColor = Color.DarkOrange;
+                        lblCalStatus.Text = "Calendar: Syncing CalDAV...";
+                        await SyncSingleAccountAsync(account);
+                        LoadAccounts();
+                        AccountsChanged?.Invoke();
+                    };
+                    pnlActions.Controls.Add(btnSyncCalDav);
+                }
+            }
+
+            var btnTest = CreateActionButton("⚡ Test", scale, haloPad);
             btnTest.Click += async (s, e) =>
             {
                 btnTest.Enabled = false;
-                lblStatus.ForeColor = Color.DarkOrange;
-                lblStatus.Text = $"{account.Host}:{account.Port}{providerTag} • Status: Testing connection...";
+                lblMailStatus.ForeColor = Color.DarkOrange;
+                lblMailStatus.Text = $"Mail (IMAP): {account.Host}:{account.Port}{providerTag} • Testing...";
+                lblCalStatus.ForeColor = Color.DarkOrange;
+                lblCalStatus.Text = "Calendar: Testing connection...";
 
-                var (success, msg, unread) = await _imapService.TestConnectionAsync(account);
-                account.ConnectionStatus = success ? $"Connected ({unread} unread)" : "Failed";
-                account.ConnectionError = success ? null : msg;
+                var (imapOk, imapMsg, unread) = await _imapService.TestConnectionAsync(account);
+                account.ConnectionStatus = imapOk ? $"Connected ({unread} unread)" : "Failed";
+                account.ConnectionError = imapOk ? null : imapMsg;
 
-                lblStatus.ForeColor = success ? Color.DarkGreen : Color.Red;
-                lblStatus.Text = $"{account.Host}:{account.Port}{providerTag} • Status: {FormatConnectionStatus(account.ConnectionStatus)}";
+                lblMailStatus.ForeColor = imapOk ? Color.DarkGreen : Color.Red;
+                lblMailStatus.Text = $"Mail (IMAP): {account.Host}:{account.Port}{providerTag} • {FormatMailStatus(account.ConnectionStatus)}";
+
+                if (_syncService != null)
+                {
+                    var calResult = await _syncService.TestAccountCalendarAsync(account);
+                    lblCalStatus.ForeColor = calResult.Success ? Color.FromArgb(16, 124, 65) : Color.FromArgb(180, 95, 0);
+                    lblCalStatus.Text = $"Calendar: {calResult.Message}";
+                    CalendarLogBus.Log(calResult.Success
+                        ? $"[✓] Test ({account.Email}) {calResult.Message}"
+                        : $"[!] Test ({account.Email}) {calResult.Message}");
+                }
+                else
+                {
+                    var (txt, col) = BuildCalendarStatusLine(account, _syncStore.GetAccountState(account.Id));
+                    lblCalStatus.Text = txt;
+                    lblCalStatus.ForeColor = col;
+                }
+
                 btnTest.Enabled = true;
 
-                if (!success)
+                if (!imapOk)
                 {
-                    MessageBox.Show(this, msg, "Connection Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(this, imapMsg, "IMAP Connection Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             };
 
-            var btnEdit = new Button
-            {
-                Text = "✏️ Edit",
-                UseMnemonic = false,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                Padding = new Padding((int)(10 * scale), (int)(4 * scale), (int)(10 * scale), (int)(4 * scale)),
-                Margin = new Padding(0, 0, (int)(6 * scale), 0),
-                FlatStyle = FlatStyle.System,
-                Cursor = Cursors.Hand
-            };
+            var btnEdit = CreateActionButton("✏️ Edit", scale, haloPad);
             btnEdit.Click += (s, e) =>
             {
                 using var dlg = new AddAccountDialog(_imapService, account);
@@ -449,13 +682,13 @@ namespace KerkenezCalendar.UI.Tabs
                 AutoSize = true,
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 Padding = new Padding((int)(8 * scale), (int)(4 * scale), (int)(8 * scale), (int)(4 * scale)),
-                Margin = new Padding(0),
+                Margin = new Padding(0, haloPad, 0, 0),
                 FlatStyle = FlatStyle.System,
                 Cursor = Cursors.Hand
             };
             btnDelete.Click += (s, e) =>
             {
-                string msg = $"Are you sure you want to remove '{account.Name}' ({account.Email})?\nThis will remove it from %APPDATA%\\Kerkenez\\accounts.dat.";
+                string msg = $"Are you sure you want to remove '{account.Name}' ({account.Email})?\nThis will remove it from %APPDATA%\\Kerkenez\\accounts.dat and delete local cached copies of its synced events without deleting events from cloud servers.";
                 if (MessageBox.Show(this, msg, "Confirm Removal", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
                 {
                     var accounts = _configService.GetAccounts();
@@ -463,13 +696,24 @@ namespace KerkenezCalendar.UI.Tabs
                     _configService.SaveAccounts(accounts);
                     _configService.Settings.AccountIds.Remove(account.Id);
                     _configService.SaveConfig();
+
+                    var stateToClean = _syncStore.GetAccountState(account.Id);
+                    if (stateToClean != null &&
+                        string.Equals(stateToClean.Provider, "Google", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(stateToClean.RefreshToken))
+                    {
+                        _ = GoogleCalendarOAuthService.RevokeTokenAsync(stateToClean.RefreshToken);
+                    }
+
+                    _syncStore.RemoveAccountState(account.Id);
+                    _eventService?.RemoveCloudEventsForAccount(account.Id);
+
                     LoadAccounts();
                     AccountsChanged?.Invoke();
                 }
             };
 
-            var actionTips = new ToolTip();
-            actionTips.SetToolTip(btnTest, "Test connection");
+            actionTips.SetToolTip(btnTest, "Test IMAP mail & Calendar connections");
             actionTips.SetToolTip(btnEdit, "Edit account settings");
             actionTips.SetToolTip(btnDelete, "Delete account");
 
@@ -480,10 +724,161 @@ namespace KerkenezCalendar.UI.Tabs
             card.Controls.Add(chkEnabled);
             card.Controls.Add(lblName);
             card.Controls.Add(lblEmail);
-            card.Controls.Add(lblStatus);
+            card.Controls.Add(lblMailStatus);
+            card.Controls.Add(lblCalStatus);
             card.Controls.Add(pnlActions);
 
             return card;
+        }
+
+        private static Button CreateActionButton(string text, float scale, int topOffset = 0)
+        {
+            return new Button
+            {
+                Text = text,
+                UseMnemonic = false,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Padding = new Padding((int)(9 * scale), (int)(4 * scale), (int)(9 * scale), (int)(4 * scale)),
+                Margin = new Padding(0, topOffset, (int)(6 * scale), 0),
+                FlatStyle = FlatStyle.System,
+                Cursor = Cursors.Hand
+            };
+        }
+
+        public async Task<bool> LinkGoogleCalendarAsync(EmailAccount account)
+        {
+            var (ok, err, tokens) = await GoogleCalendarOAuthService.SignInAsync(account.Email, _syncStore);
+            if (!ok || tokens == null)
+            {
+                CalendarLogBus.Log($"[!] Google Calendar sign-in failed for {account.Email}: {err}");
+                MessageBox.Show(this.FindForm(), err ?? "Google Calendar sign-in failed.", "Google Calendar", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+
+            _syncStore.SaveAccountState(new AccountSyncState
+            {
+                AccountId = account.Id,
+                Provider = "Google",
+                LinkedEmail = string.IsNullOrWhiteSpace(tokens.Email) ? account.Email : tokens.Email,
+                AccessToken = tokens.AccessToken,
+                RefreshToken = tokens.RefreshToken,
+                AccessTokenExpiresUtc = DateTime.UtcNow.AddSeconds(tokens.ExpiresIn),
+                LastRefreshedUtc = DateTime.UtcNow
+            });
+
+            CalendarLogBus.Log($"[✓] Google Calendar linked for {account.Email}");
+            await SyncSingleAccountAsync(account);
+            return true;
+        }
+
+        private async Task ConfigureCalDavAsync(EmailAccount account, AccountSyncState? existing)
+        {
+            string defaultUrl = CalDavCalendarProvider.ResolveDefaultCalDavUrl(account, existing);
+
+            using var dlg = new Form
+            {
+                Text = $"CalDAV Settings — {account.Name}",
+                Size = new Size(460, 210),
+                StartPosition = FormStartPosition.CenterParent,
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                Font = new Font("Segoe UI", 9F)
+            };
+
+            var lbl = new Label
+            {
+                Text = $"CalDAV Server URL for {account.Email} (uses saved email + app password):",
+                Left = 16,
+                Top = 16,
+                Width = 412,
+                AutoSize = false,
+                Height = 32
+            };
+            var txtUrl = new TextBox
+            {
+                Text = defaultUrl,
+                Left = 16,
+                Top = 52,
+                Width = 412
+            };
+            var btnSave = new Button
+            {
+                Text = "Save & Test",
+                DialogResult = DialogResult.OK,
+                Left = 246,
+                Top = 104,
+                Width = 96,
+                Height = 32,
+                FlatStyle = FlatStyle.System
+            };
+            var btnCancel = new Button
+            {
+                Text = "Cancel",
+                DialogResult = DialogResult.Cancel,
+                Left = 348,
+                Top = 104,
+                Width = 80,
+                Height = 32,
+                FlatStyle = FlatStyle.System
+            };
+            var btnDisable = new Button
+            {
+                Text = "Remove",
+                Left = 16,
+                Top = 104,
+                Width = 80,
+                Height = 32,
+                FlatStyle = FlatStyle.System
+            };
+            btnDisable.Click += (s, e) =>
+            {
+                _syncStore.RemoveAccountState(account.Id);
+                _eventService?.RemoveCloudEventsForAccount(account.Id);
+                dlg.DialogResult = DialogResult.Abort;
+                dlg.Close();
+            };
+
+            dlg.Controls.AddRange(new Control[] { lbl, txtUrl, btnDisable, btnSave, btnCancel });
+            dlg.AcceptButton = btnSave;
+            dlg.CancelButton = btnCancel;
+
+            var res = dlg.ShowDialog(this.FindForm());
+            if (res == DialogResult.OK)
+            {
+                string url = txtUrl.Text.Trim();
+                if (string.IsNullOrWhiteSpace(url)) return;
+
+                var state = new AccountSyncState
+                {
+                    AccountId = account.Id,
+                    Provider = "CalDAV",
+                    LinkedEmail = account.Email,
+                    CalDavUrl = url
+                };
+                _syncStore.SaveAccountState(state);
+
+                if (_syncService != null)
+                {
+                    var test = await _syncService.TestAccountCalendarAsync(account);
+                    CalendarLogBus.Log(test.Success
+                        ? $"[✓] CalDAV ({account.Email}): {test.Message}"
+                        : $"[!] CalDAV ({account.Email}): {test.Message}");
+                    MessageBox.Show(this.FindForm(), test.Message, "CalDAV Discovery", MessageBoxButtons.OK,
+                        test.Success ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+                    if (test.Success)
+                    {
+                        await SyncSingleAccountAsync(account);
+                    }
+                }
+            }
+        }
+
+        private async Task SyncSingleAccountAsync(EmailAccount account)
+        {
+            if (_syncService == null) return;
+            await _syncService.SyncAccountAsync(account);
         }
 
         private void OnAddAccountClick(object? sender, EventArgs e)
@@ -491,11 +886,17 @@ namespace KerkenezCalendar.UI.Tabs
             using var dlg = new AddAccountDialog(_imapService);
             if (dlg.ShowDialog(this.FindForm()) == DialogResult.OK)
             {
+                var added = dlg.ResultAccount;
                 var accounts = _configService.GetAccounts();
-                accounts.Add(dlg.ResultAccount);
+                accounts.Add(added);
                 _configService.SaveAccounts(accounts);
                 LoadAccounts();
                 AccountsChanged?.Invoke();
+
+                if (CalendarSyncStore.IsGmailAccount(added) && _unlinkedCalendarPulseHosts.Count > 0)
+                {
+                    this.BeginInvoke(new Action(() => HighlightUnlinkedCalendarButtons(waves: 2)));
+                }
             }
         }
 
@@ -509,6 +910,14 @@ namespace KerkenezCalendar.UI.Tabs
                 var (success, msg, unread) = await _imapService.TestConnectionAsync(acc);
                 acc.ConnectionStatus = success ? $"Connected ({unread} unread)" : "Failed";
                 acc.ConnectionError = success ? null : msg;
+
+                if (_syncService != null)
+                {
+                    var cal = await _syncService.TestAccountCalendarAsync(acc);
+                    CalendarLogBus.Log(cal.Success
+                        ? $"[✓] Calendar Test ({acc.Email}): {cal.Message}"
+                        : $"[!] Calendar Test ({acc.Email}): {cal.Message}");
+                }
             }
 
             LoadAccounts();

@@ -20,6 +20,7 @@ namespace KerkenezCalendar.UI.Controls
 
         public event Action<CalendarEvent>? EditRequested;
         public event Action<CalendarEvent>? DeleteRequested;
+        public event Action<CalendarEvent>? QuickEventAdded;
 
         // View Mode Controls
         private Panel _pnlEventViewer = null!;
@@ -401,17 +402,26 @@ namespace KerkenezCalendar.UI.Controls
                 _lblReminder.Text = ev.GetReminderDisplayText();
                 _lblLocation.Text = string.IsNullOrWhiteSpace(ev.Location) ? "(None)" : ev.Location;
 
-                // Lookup account name
+                // Lookup account name and sync status
                 string accountName = "Local Calendar (Default)";
                 if (!string.IsNullOrEmpty(ev.AccountId))
                 {
                     var acc = _configService.GetAccounts().FirstOrDefault(a => a.Id == ev.AccountId);
-                    if (acc != null)
-                    {
-                        accountName = $"{acc.Name} ({acc.Email})";
-                    }
+                    string baseName = acc != null ? $"{acc.Name} ({acc.Email})" : "Linked Account";
+                    string syncBadge = ev.IsReadOnly
+                        ? "Read-only"
+                        : ev.SyncStatus switch
+                        {
+                            "Synced" => "Synced",
+                            "PendingCreate" or "PendingUpdate" => "Pending sync",
+                            "Error" => "Sync error",
+                            _ => "Local"
+                        };
+                    accountName = $"{baseName} • {syncBadge}";
                 }
                 _lblAccount.Text = accountName;
+                _btnEdit.Enabled = !ev.IsReadOnly;
+                _btnDelete.Enabled = !ev.IsReadOnly;
 
                 _lblCategory.Text = ev.Category;
                 if (!string.IsNullOrEmpty(ev.ColorTag))
@@ -518,6 +528,7 @@ namespace KerkenezCalendar.UI.Controls
             _eventService.AddEvent(newEv);
             _txtQuickTitle.Text = "";
             SetEvent(newEv);
+            QuickEventAdded?.Invoke(newEv);
         }
     }
 }

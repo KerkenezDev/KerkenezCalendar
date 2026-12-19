@@ -168,6 +168,65 @@ namespace KerkenezCalendar.Services
             }
         }
 
+        public CalendarEvent? GetEventById(string id)
+        {
+            if (string.IsNullOrWhiteSpace(id)) return null;
+            lock (_lock)
+            {
+                return _events.FirstOrDefault(e => e.Id == id);
+            }
+        }
+
+        public List<CalendarEvent> GetEventsForAccount(string accountId)
+        {
+            if (string.IsNullOrWhiteSpace(accountId)) return new List<CalendarEvent>();
+            lock (_lock)
+            {
+                return _events.Where(e => string.Equals(e.AccountId, accountId, StringComparison.OrdinalIgnoreCase)).ToList();
+            }
+        }
+
+        public bool ApplySyncMutations(Func<List<CalendarEvent>, bool> mutator)
+        {
+            bool changed = false;
+            lock (_lock)
+            {
+                changed = mutator(_events);
+                if (changed)
+                {
+                    SaveEventsInternal();
+                }
+            }
+            if (changed)
+            {
+                SignalDataChanged();
+                EventsChanged?.Invoke();
+            }
+            return changed;
+        }
+
+        public int RemoveCloudEventsForAccount(string accountId)
+        {
+            if (string.IsNullOrWhiteSpace(accountId)) return 0;
+            int removed = 0;
+            lock (_lock)
+            {
+                removed = _events.RemoveAll(e =>
+                    string.Equals(e.AccountId, accountId, StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrEmpty(e.RemoteEventId));
+                if (removed > 0)
+                {
+                    SaveEventsInternal();
+                }
+            }
+            if (removed > 0)
+            {
+                SignalDataChanged();
+                EventsChanged?.Invoke();
+            }
+            return removed;
+        }
+
         public List<CalendarEvent> GetEventsForDate(DateTime date)
         {
             DateTime targetDate = date.Date;
@@ -248,6 +307,7 @@ namespace KerkenezCalendar.Services
                 _events.Add(ev);
                 SaveEventsInternal();
             }
+            SignalDataChanged();
             EventsChanged?.Invoke();
         }
 
@@ -259,6 +319,7 @@ namespace KerkenezCalendar.Services
                 RecurrenceHelper.UpdateNextOccurrence(ev, DateTime.Now);
             }
 
+            bool updated = false;
             lock (_lock)
             {
                 int index = _events.FindIndex(e => e.Id == ev.Id);
@@ -266,9 +327,14 @@ namespace KerkenezCalendar.Services
                 {
                     _events[index] = ev;
                     SaveEventsInternal();
+                    updated = true;
                 }
             }
-            EventsChanged?.Invoke();
+            if (updated)
+            {
+                SignalDataChanged();
+                EventsChanged?.Invoke();
+            }
         }
 
         public bool DeleteEvent(string id)
@@ -285,6 +351,7 @@ namespace KerkenezCalendar.Services
             }
             if (removed)
             {
+                SignalDataChanged();
                 EventsChanged?.Invoke();
             }
             return removed;
@@ -362,7 +429,7 @@ namespace KerkenezCalendar.Services
             var sb = new StringBuilder();
             sb.AppendLine("BEGIN:VCALENDAR");
             sb.AppendLine("VERSION:2.0");
-            sb.AppendLine("PRODID:-//Kerkenez//Kerkenez Calendar 1.0//EN");
+            sb.AppendLine("PRODID:-//Kerkenez//Kerkenez Calendar 1.1//EN");
             sb.AppendLine("CALSCALE:GREGORIAN");
             sb.AppendLine("METHOD:PUBLISH");
 
@@ -404,7 +471,7 @@ namespace KerkenezCalendar.Services
                         sb.AppendLine("BEGIN:VALARM");
                         sb.AppendLine("ACTION:DISPLAY");
                         sb.AppendLine($"DESCRIPTION:Reminder for {EscapeIcs(ev.Title)}");
-                        sb.AppendLine($"-TRIGGER:PT{ev.ReminderMinutesBefore}M");
+                        sb.AppendLine($"TRIGGER:-PT{ev.ReminderMinutesBefore}M");
                         sb.AppendLine("END:VALARM");
                     }
 

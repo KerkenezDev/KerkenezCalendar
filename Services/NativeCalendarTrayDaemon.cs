@@ -309,7 +309,7 @@ namespace KerkenezCalendar.Services
             try
             {
                 string syncTitle = "Kerkenez Calendar";
-                string syncMsg = $"Accounts and calendar synced.\n{activeAccounts} active accounts • {totalEvents} events loaded.";
+                string syncMsg = $"Cloud calendar sync finished.\n{activeAccounts} account(s) • {totalEvents} event(s) loaded.";
 
                 if (!silent)
                 {

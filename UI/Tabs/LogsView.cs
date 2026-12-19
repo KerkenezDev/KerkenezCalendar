@@ -123,16 +123,26 @@ namespace KerkenezCalendar.UI.Tabs
 
         public void AppendLog(string message)
         {
+            if (this.IsDisposed) return;
             if (this.InvokeRequired)
             {
                 this.BeginInvoke(new Action<string>(AppendLog), message);
                 return;
             }
 
-            string timestamp = DateTime.Now.ToString("HH:mm:ss");
-            string line = message.StartsWith("\r\n")
-                ? $"\r\n[{timestamp}] {message.TrimStart('\r', '\n')}"
-                : $"[{timestamp}] {message}";
+            bool hasTimestamp = message.Length >= 10 && message[0] == '[' && message[3] == ':' && message[6] == ':' && message[9] == ']';
+            string line;
+            if (hasTimestamp)
+            {
+                line = message;
+            }
+            else
+            {
+                string timestamp = DateTime.Now.ToString("HH:mm:ss");
+                line = message.StartsWith("\r\n")
+                    ? $"\r\n[{timestamp}] {message.TrimStart('\r', '\n')}"
+                    : $"[{timestamp}] {message}";
+            }
 
             _logBuffer.AppendLine(line);
 

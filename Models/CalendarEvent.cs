@@ -30,6 +30,18 @@ namespace KerkenezCalendar.Models
         public bool IsCompleted { get; set; } = false;
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 
+        // Cloud Sync Metadata (backward-compatible nullable/defaulted fields)
+        public string? Provider { get; set; }
+        public string? RemoteEventId { get; set; }
+        public string? RemoteCalendarId { get; set; }
+        public string? RemoteHref { get; set; }
+        public string? RemoteETag { get; set; }
+        public DateTime? LastSyncedUtc { get; set; }
+        public DateTime UpdatedAtUtc { get; set; } = DateTime.UtcNow;
+        public string SyncStatus { get; set; } = "Local";
+        public string? SyncError { get; set; }
+        public bool IsReadOnly { get; set; } = false;
+
         [JsonIgnore]
         public bool IsRecurring => !string.IsNullOrEmpty(Recurrence) && !Recurrence.Equals("None", StringComparison.OrdinalIgnoreCase);
 
@@ -74,7 +86,17 @@ namespace KerkenezCalendar.Models
                 RecurrenceRule = this.RecurrenceRule,
                 RecurrenceEnd = this.RecurrenceEnd,
                 IsCompleted = this.IsCompleted,
-                CreatedAt = this.CreatedAt
+                CreatedAt = this.CreatedAt,
+                Provider = this.Provider,
+                RemoteEventId = this.RemoteEventId,
+                RemoteCalendarId = this.RemoteCalendarId,
+                RemoteHref = this.RemoteHref,
+                RemoteETag = this.RemoteETag,
+                LastSyncedUtc = this.LastSyncedUtc,
+                UpdatedAtUtc = this.UpdatedAtUtc,
+                SyncStatus = this.SyncStatus,
+                SyncError = this.SyncError,
+                IsReadOnly = this.IsReadOnly
             };
         }
 
