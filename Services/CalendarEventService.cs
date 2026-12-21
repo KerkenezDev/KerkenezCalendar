@@ -429,7 +429,7 @@ namespace KerkenezCalendar.Services
             var sb = new StringBuilder();
             sb.AppendLine("BEGIN:VCALENDAR");
             sb.AppendLine("VERSION:2.0");
-            sb.AppendLine("PRODID:-//Kerkenez//Kerkenez Calendar 1.1//EN");
+            sb.AppendLine("PRODID:-//Kerkenez//Kerkenez Calendar 0.6//EN");
             sb.AppendLine("CALSCALE:GREGORIAN");
             sb.AppendLine("METHOD:PUBLISH");
 

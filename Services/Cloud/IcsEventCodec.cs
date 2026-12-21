@@ -206,7 +206,7 @@ namespace KerkenezCalendar.Services.Cloud
             var sb = new StringBuilder();
             sb.Append("BEGIN:VCALENDAR\r\n");
             sb.Append("VERSION:2.0\r\n");
-            sb.Append("PRODID:-//Kerkenez//Kerkenez Calendar 1.1//EN\r\n");
+            sb.Append("PRODID:-//Kerkenez//Kerkenez Calendar 0.6//EN\r\n");
             sb.Append("CALSCALE:GREGORIAN\r\n");
             sb.Append("BEGIN:VEVENT\r\n");
             sb.Append($"UID:{EscapeIcs(uid)}\r\n");

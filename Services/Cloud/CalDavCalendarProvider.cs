@@ -431,7 +431,7 @@ namespace KerkenezCalendar.Services.Cloud
             {
                 using var req = new HttpRequestMessage(method, currentUrl);
                 req.Headers.Authorization = new AuthenticationHeaderValue("Basic", basicToken);
-                req.Headers.UserAgent.ParseAdd("KerkenezCalendar/1.1");
+                req.Headers.UserAgent.ParseAdd("KerkenezCalendar/0.6");
                 if (!string.IsNullOrWhiteSpace(depth))
                 {
                     req.Headers.TryAddWithoutValidation("Depth", depth);
