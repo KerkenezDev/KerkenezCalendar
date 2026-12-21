@@ -10,7 +10,15 @@ namespace KerkenezCalendar.Services
         private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "KerkenezCalendarTray";
 
+        public static string StartMenuFolderPath => Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs),
+            "Kerkenez");
+
         public static string StartMenuShortcutPath => Path.Combine(
+            StartMenuFolderPath,
+            "Kerkenez Calendar.lnk");
+
+        public static string LegacyStartMenuShortcutPath => Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.Programs),
             "Kerkenez Calendar.lnk");
 
@@ -18,7 +26,10 @@ namespace KerkenezCalendar.Services
             Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
             "Kerkenez Calendar.lnk");
 
-        public static bool ShortcutsExist => File.Exists(StartMenuShortcutPath) || File.Exists(DesktopShortcutPath);
+        public static bool ShortcutsExist =>
+            File.Exists(StartMenuShortcutPath) ||
+            File.Exists(LegacyStartMenuShortcutPath) ||
+            File.Exists(DesktopShortcutPath);
 
         public static string GetExecutablePath()
         {
@@ -147,7 +158,13 @@ namespace KerkenezCalendar.Services
                 if (createStartMenu)
                 {
                     if (!CreateShellLink(StartMenuShortcutPath, exePath))
+                    {
                         allOk = false;
+                    }
+                    else if (File.Exists(LegacyStartMenuShortcutPath))
+                    {
+                        try { File.Delete(LegacyStartMenuShortcutPath); } catch { }
+                    }
                 }
 
                 NativeMethods.RefreshShellIcons();
@@ -248,8 +265,9 @@ namespace KerkenezCalendar.Services
             {
                 bool desktopExists = File.Exists(DesktopShortcutPath);
                 bool startMenuExists = File.Exists(StartMenuShortcutPath);
+                bool legacyStartMenuExists = File.Exists(LegacyStartMenuShortcutPath);
 
-                if (!desktopExists && !startMenuExists) return false;
+                if (!desktopExists && !startMenuExists && !legacyStartMenuExists) return false;
 
                 bool anyChanged = false;
 
@@ -262,6 +280,12 @@ namespace KerkenezCalendar.Services
                 if (startMenuExists)
                 {
                     if (HealSingleShortcut(StartMenuShortcutPath, exePath))
+                        anyChanged = true;
+                }
+
+                if (legacyStartMenuExists)
+                {
+                    if (HealSingleShortcut(LegacyStartMenuShortcutPath, exePath))
                         anyChanged = true;
                 }
 
@@ -326,8 +350,10 @@ namespace KerkenezCalendar.Services
             var candidatePaths = new[]
             {
                 StartMenuShortcutPath,
+                LegacyStartMenuShortcutPath,
                 DesktopShortcutPath,
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Desktop), "Kerkenez Calendar.lnk"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Kerkenez", "Kerkenez Calendar.lnk"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms), "Kerkenez Calendar.lnk"),
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory), "Kerkenez Calendar.lnk")
             };
@@ -345,6 +371,19 @@ namespace KerkenezCalendar.Services
                 {
                     System.Diagnostics.Debug.WriteLine($"[StartupRegistrationService] Error deleting shortcut at '{path}': {ex.Message}");
                 }
+            }
+
+            try
+            {
+                if (Directory.Exists(StartMenuFolderPath) &&
+                    Directory.GetFileSystemEntries(StartMenuFolderPath).Length == 0)
+                {
+                    Directory.Delete(StartMenuFolderPath, false);
+                }
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[StartupRegistrationService] Error cleaning empty Start Menu folder: {ex.Message}");
             }
 
             NativeMethods.RefreshShellIcons();
